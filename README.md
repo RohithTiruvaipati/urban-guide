@@ -1,195 +1,123 @@
 # Distributed Proxy Generation System
 
-A lightweight, fault-tolerant distributed proxy generation engine designed to transcode batches of raw 4K/6K camera footage into **Adobe Premiere Pro-compatible proxy files** across a cluster of worker nodes faster than Adobe Media Encoder's default single-machine sequential queue.
+A Go pipeline for batch-generating editing proxies from camera footage. The producer queues one job per clip in Redis Streams. Independent workers run FFmpeg to produce ProRes 422 Proxy (`_Proxy.mov`) or H.264 (`_Proxy.mp4`) files.
 
-Built with **Go**, **Redis Streams**, and **FFmpeg**.
+## Quick start
 
----
+Run the following blocks in the **same terminal**, from the repository root. Start with one camera clip in a dedicated folder, or use the six sample clips already in `test_footage/raw`.
 
-## Architecture Overview
+### 1. Start Redis and build
 
-```
-[Raw Footage Directory] (Watch folder / S3 / Shared NFS)
-          │
-          ▼
-┌─────────────────────────────────────────────────────────────┐
-│                      Go Producer CLI                        │
-│   • Validates footage accessibility & probes streams        │
-│   • Dispatches 1 job per clip to Redis Stream               │
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-            Redis Stream: `proxy:jobs` (Group: `proxy_workers`)
-                               │
-            ┌──────────────────┼──────────────────┐
-            ▼                  ▼                  ▼
-     ┌─────────────┐    ┌─────────────┐    ┌─────────────┐
-     │ Go Worker 1 │    │ Go Worker 2 │    │ Go Worker 3 │
-     │  (Node #1)  │    │  (Node #2)  │    │  (Node #3)  │
-     └──────┬──────┘    └──────┬──────┘    └──────┬──────┘
-            │                  │                  │
-      FFmpeg Transcode   FFmpeg Transcode   FFmpeg Transcode
-      (ProRes / H.264)   (ProRes / H.264)   (ProRes / H.264)
-            │                  │                  │
-            └──────────────────┼──────────────────┘
-                               ▼
-┌─────────────────────────────────────────────────────────────┐
-│                    Proxy Output Folder                      │
-│   `<original_basename>_Proxy.mov` (Apple ProRes 422 Proxy)  │
-│   `<original_basename>_Proxy.mp4` (H.264 1080p/720p Proxy)  │
-│                                                             │
-│   • Audio Track Conformity: 1:1 matching channel layout     │
-│   • Framerate & Timecode Lock: Zero drift                   │
-│   • Premiere Pro "Attach Proxies": Instant 100% Match       │
-└─────────────────────────────────────────────────────────────┘
-                               │
-                  Redis `XACK` / `XAUTOCLAIM`
-       (Dead workers auto-claimed after timeout with 0 lost jobs)
-```
-
----
-
-## Why This Exists
-
-In professional video post-production (commercials, features, multicam shoots), assistants spend hours waiting for Adobe Media Encoder (AME) or DaVinci Resolve to sequentially transcode hundreds of gigabytes of raw camera rushes (Sony FX6/A7SIII, RED R3D, ARRI ProRes, Blackmagic BRAW) on a single editing workstation.
-
-This system distributes transcoding across multiple local or cloud worker instances:
-1. **Durable Work Distribution**: Redis Streams consumer groups (`XREADGROUP`) ensure each clip is claimed by exactly one worker with zero duplicated work.
-2. **Automatic Crash Recovery**: If a worker node crashes mid-transcode (`kill -9`, spot VM eviction, OOM), surviving workers reclaim the orphaned job via `XAUTOCLAIM` and finish the batch without human intervention.
-3. **Premiere Pro Native Compliance**: Generates true ProRes 422 Proxy or H.264 proxies with exact audio track preservation so Premiere Pro's native **"Attach Proxies"** feature attaches every clip automatically.
-
----
-
-## Tech Stack & Design Tradeoffs
-
-| Component | Technology | Rationale & Tradeoffs |
-| :--- | :--- | :--- |
-| **Queue / Coordination** | **Redis Streams** (`XREADGROUP`, `XAUTOCLAIM`, `XACK`) | Durable queuing, single-delivery consumer groups, and pending-entries tracking without Kafka cluster overhead. *Tradeoff: lower throughput ceiling than Kafka, but perfect for media transcoding pipelines.* |
-| **Worker Engine** | **Go (Golang)** | Compiles to a single zero-dependency static binary you can scp/deploy to any VM in seconds. |
-| **Transcode Core** | **FFmpeg** | Industry-standard codec engine with hardware acceleration, ProRes 422 Proxy (`prores_ks`), and multichannel audio copy. |
-| **Telemetry** | **CLI Dashboard** | Lightweight terminal telemetry polling Redis for progress, pending tasks, active workers, and throughput. |
-
-> [!NOTE]
-> **What was deliberately excluded**: Kafka, Spring Boot, and Kubernetes were omitted to keep the stack lightweight, reproducible on standalone cloud VMs or local machines in under 2 minutes, and hyper-focused on media pipeline fault tolerance.
-
----
-
-## Benchmark Results
-
-Transcoding a batch of **Raw 4K UHD (3840x2160 @ 30fps)** clips into **Apple ProRes 422 Proxy (1920x1080)**:
-
-| Worker Pool | Wall-Clock Time | Speedup | Scaling Efficiency | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **1 Worker (Baseline)** | **19s** | **1.00x** | **100.0%** | Sequential single-pipeline baseline (similar to AME) |
-| **2 Workers** | **14s** | **1.36x** | **67.9%** | 2 parallel worker processes |
-| **3 Workers** | **18s** | **1.06x** | **35.2%** | Demonstrates CPU core & disk I/O saturation on single host |
-
-*(Note: On separate cloud VMs with independent compute and network bandwidth, scaling approaches linear speedup before shared storage saturation).*
-
----
-
-## Live Fault-Tolerance & Auto-Recovery Demo
-
-To prove the system recovers when a worker is killed mid-job without dropping tasks:
+Requirements are Go 1.24 or later, Docker with Compose, and `ffmpeg` and `ffprobe` on your PATH. On macOS, Homebrew can install FFmpeg with `brew install ffmpeg`. If you use Colima, start it before running Docker Compose.
 
 ```bash
-# Run the automated fault injection test
-yarn demo:fault
-# or: bash scripts/demo_fault_tolerance.sh
+# macOS with Colima only
+# colima start
+
+docker compose -f infra/docker-compose.yml up -d redis
+docker exec proxy_system_redis redis-cli PING  # Expect PONG
+
+mkdir -p bin
+go build -o bin/proxy-producer ./cmd/producer
+go build -o bin/proxy-worker ./cmd/worker
+go build -o bin/proxy-monitor ./cmd/monitor
 ```
 
-### What Happens:
-1. Producer enqueues 6 raw 4K jobs to `proxy:jobs`.
-2. `Worker 1` (`worker-alpha`) and `Worker 2` (`worker-beta`) start processing.
-3. **Fault Injection**: `kill -9 <Worker-1-PID>` abruptly terminates Worker 1 while transcoding Clip #1.
-4. `Worker 2` detects the orphaned un-ACKed job in Redis via `XAUTOCLAIM` (idle timeout threshold: 4s).
-5. `Worker 2` reclaims the abandoned task:
-   ```
-   2026/09/03 15:23:10 ⚡ [FAULT RECOVERY] Worker [worker-beta] RECLAIMED abandoned job [1788466983576-0] for clip 'A001_C001_09038M_001.mp4'!
-   ```
-6. The entire batch finishes with **6/6 completed proxies** and **zero lost jobs**.
+`yarn build` is a shortcut for the build commands.
 
----
+### 2. Run on sample clips or your own footage
 
-## Premiere Pro "Attach Proxies" Verification
-
-Premiere Pro's proxy engine strictly requires that proxy files match the source footage in:
-1. **Audio Channel Layout**: If the source has 4 mono audio channels, the proxy must have 4 mono audio channels (or Premiere rejects attachment).
-2. **Framerate & Duration**: Exact frame count match ($\le 1$ frame delta) to prevent audio drift.
-3. **File Suffix**: Standard `<name>_Proxy.<ext>` naming.
-
-Run the compliance audit tool:
 ```bash
-yarn verify
-# or: bash scripts/verify_premiere_compatibility.sh ./test_footage/raw ./proxies
+input_dir="$PWD/test_footage/raw"
+# To use your own footage, uncomment this line and set your folder:
+# input_dir="$HOME/Desktop/My Footage"
+
+output_dir="$(mktemp -d "${TMPDIR:-/tmp}/proxy-test.XXXXXXXX")"
+export PROXY_STREAM="proxy:demo:$(basename "$output_dir")"
+export PROXY_GROUP=proxy_workers
+
+./bin/proxy-worker --worker-id=alpha --claim-idle=600 &
+alpha_pid=$!
+./bin/proxy-worker --worker-id=beta --claim-idle=600 &
+beta_pid=$!
+
+./bin/proxy-producer \
+  -input "$input_dir" \
+  -output "$output_dir" \
+  -codec prores \
+  -res 1080p
+printf '\nOutput folder: %s\n' "$output_dir"
 ```
 
-### Sample Output:
-```
-==================================================================
-🔍 PREMIERE PRO PROXY CONFORMITY AUDIT
-==================================================================
-✅ [PERFECT] A001_C001_09038M_001_Proxy (prores 1920x1080) | Frames: 120/120 | Audio: 1ch | Premiere Ready!
-✅ [PERFECT] A001_C002_09038M_001_Proxy (prores 1920x1080) | Frames: 120/120 | Audio: 1ch | Premiere Ready!
-✅ [PERFECT] A001_C003_09038M_001_Proxy (prores 1920x1080) | Frames: 120/120 | Audio: 1ch | Premiere Ready!
-==================================================================
-📊 AUDIT SUMMARY: 6/6 Proxies Passed Strict Premiere Pro Compliance
-🎉 100% SUCCESS: All proxies can be cleanly attached via Premiere Pro 'Attach Proxies'!
-```
+The producer recursively scans the source folder. Pick a test folder with distinct clip basenames because outputs are written into a single directory. Wait for one `Completed` message per enqueued clip. With multiple clips, look for both worker IDs in the logs. Keep the original files in place while the workers are running.
 
----
+### 3. Verify the proxies
 
-## Quick Start Guide
+Check for `codec_name=prores` and `profile=Proxy`. A 3840×2160 landscape source should produce a 1920×1080 proxy at the default resolution. The exact dimensions depend on the source aspect ratio.
 
-### Prerequisites
-* Go 1.22+
-* Docker (for Redis)
-* FFmpeg & FFprobe installed (`brew install ffmpeg` on macOS or `apt install ffmpeg` on Ubuntu)
-
-### 1. Start Redis Infrastructure
 ```bash
-yarn infra:up
-# or: docker compose -f infra/docker-compose.yml up -d redis
+for proxy in "$output_dir"/*_Proxy.mov; do
+  printf '\n%s\n' "$(basename "$proxy")"
+  ffprobe -v error -select_streams v:0 \
+    -show_entries stream=codec_name,profile,width,height,avg_frame_rate \
+    -of default=noprint_wrappers=1 "$proxy"
+done
+
+docker exec proxy_system_redis redis-cli XINFO GROUPS "$PROXY_STREAM"
+# After the whole batch finishes, expect pending=0 and lag=0.
+
+bash scripts/verify_premiere_compatibility.sh "$input_dir" "$output_dir"
+open "$output_dir"  # macOS
 ```
 
-### 2. Build Binaries
+The audit is a smoke check for frame counts and audio channel counts on regular files directly in the input directory. For nested footage, pass the directory containing the clips. For footage with multiple audio tracks, use `ffprobe` to compare the source and proxy stream by stream:
+
 ```bash
-yarn build
+# Replace the path and run once for the original and once for the proxy.
+ffprobe -v error -select_streams a \
+  -show_entries stream=index,codec_name,channels -of csv=p=0 \
+  "/path/to/clip.mov"
 ```
 
-### 3. Generate Test Footage (or use your own camera files)
+Each row represents one audio stream. The current FFmpeg command can drop additional audio tracks, and the Go verifier can still pass because it inspects only the first audio stream. In a two-mono-track test, the output retained one track. A worker can also acknowledge a job after logging a verification warning.
+
+For an application-level check, import the original into Premiere Pro. In the Project panel, select **Proxy → Attach Proxies** and choose the matching `_Proxy.mov`. Use **Toggle Proxies** in the Program Monitor, then play and scrub near the beginning and end to check picture and audio sync. [Adobe's attachment guide](https://helpx.adobe.com/premiere/desktop/organize-media/ingest-proxy-workflow/attach-proxies-to-full-resolution-media.html)
+
+When finished, stop the two workers from the same terminal:
+
 ```bash
-yarn footage:gen
+kill "$alpha_pid" "$beta_pid"
 ```
 
-### 4. Run Workers (in separate terminals or machines)
-```bash
-# Terminal 1 (Worker Node 1)
-./bin/proxy-worker --worker-id=node-1
+## Architecture and recovery
 
-# Terminal 2 (Worker Node 2)
-./bin/proxy-worker --worker-id=node-2
-```
+1. The [producer](cmd/producer/main.go) probes each source with `ffprobe` and uses `XADD` to publish a job containing absolute input and output paths and encode settings.
+2. Each [worker](cmd/worker/main.go) uses `XREADGROUP` to receive work. Redis tracks the job as pending until the worker calls `XACK`. FFmpeg reads and writes the media files directly. Workers on separate machines need the same paths mounted and accessible.
+3. A worker checks for idle pending jobs with `XAUTOCLAIM` before reading a new one. A worker crash can leave an unacknowledged job available for reassignment. The same job can run more than once. Because encoding does not refresh the message's idle time, a slow encode can also be reclaimed. Duplicate attempts can write to the same path.
 
-### 5. Enqueue Footage Batch
-```bash
-./bin/proxy-producer -input ./test_footage/raw -output ./proxies -codec prores
-```
+To try the [worker failover demo](scripts/demo_fault_tolerance.sh), run `bash scripts/demo_fault_tolerance.sh` after building. Use a disposable checkout and a dedicated test Redis instance because the script clears the default job stream and completion counter and replaces checked-in demo outputs. Run it in a fresh terminal so the custom stream from the quick start is out of scope. Recovery evidence is the surviving worker logging `RECLAIMED` for the same message ID picked up by the stopped worker, followed by completion of that job. A successful file audit alone does not establish that a reclaim occurred.
 
-### 6. Monitor in Real Time
-```bash
-yarn proxy:monitor
-```
+The proxy pipeline runs through the root Go module. The repository also contains older timeline-rendering code under `orchestrator/` and `worker/`.
 
----
+## Benchmark results
 
-## Constraints & Honest Limitations
+Previously recorded single-host test using synthetic 4K UHD (3840×2160 at 30 fps) footage and 1080p ProRes Proxy output. The baseline is this project's own single worker. The timings measure the worker batch after jobs have been queued.
 
-* **Source File Transcoding, Not Sequence Rendering**: This system operates on raw camera media files, not multi-track timeline sequences. It does not evaluate Premiere Lumetri color grades, transitions, or After Effects Dynamic Link comps.
-* **Shared Storage Bound**: Speedup scales with worker count until shared network storage / disk read bandwidth becomes the bottleneck.
-* **Intended Use Case**: Designed for video production teams, assistant editors, and post-houses offloading proxy generation to local network nodes or cloud VMs.
-* **Security & Auth**: Intended for trusted private networks; production deployment across public subnets requires TLS on Redis and authentication tokens.
+| Worker processes | Batch wall time | Speedup vs. 1 worker | Less wall time |
+| --- | ---: | ---: | ---: |
+| 1 | 19 s | 1.00× | Baseline |
+| 2 | 14 s | 1.36× | 26.3% |
+| 3 | 18 s | 1.06× | 5.3% |
 
----
+Two worker processes produced the shortest time in this run. All workers shared one machine; the recorded timings cover that setup only. A comparison with Adobe Media Encoder and scaling across separate machines would require separate benchmarks.
+
+To rerun with six stock clips, start from a disposable checkout and dedicated test Redis instance, build the binaries, then run `bash scripts/benchmark.sh 6` in a fresh terminal. The script clears the default Redis job stream and completion counter and recreates the benchmark output folders. Start with exactly the six stock clips in `test_footage/raw` for a comparable run. Timing starts after enqueueing and is reported in whole seconds.
+
+## Verified output
+
+- `go test -v ./...` passed the filename test and the 4K-to-ProRes integration test.
+- A direct run of the Go transcoder on the six checked-in clips produced six 1920×1080 ProRes Proxy files. Each had 120 frames, the same duration as its source, and one mono audio track. This run tested the transcoder and file audit. The Redis worker demo and Premiere attachment are separate checks.
 
 ## License
+
 MIT License
